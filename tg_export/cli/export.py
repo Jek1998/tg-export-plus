@@ -548,6 +548,12 @@ def _get_dir_size(path: Path) -> int | None:
 @click.option("--verify", is_flag=True, help="Verify file integrity after export")
 @click.option("--dry-run", is_flag=True, help="Show what would be exported")
 @click.option(
+    "--profile",
+    type=click.Choice(["legacy", "thumbnail_archive"]),
+    default="legacy",
+    help="Media policy for this run; thumbnail_archive never downloads originals.",
+)
+@click.option(
     "--require-takeout",
     is_flag=True,
     help="Fail instead of falling back to the regular API when Takeout cannot be started.",
@@ -562,12 +568,16 @@ def _get_dir_size(path: Path) -> int | None:
     is_flag=True,
     help="Rebuild the HTML pages of every chat, including those with nothing new.",
 )
-def run_export(account, config, output, verify, dry_run, require_takeout, no_takeout, rerender) -> None:
+def run_export(
+    account, config, output, verify, dry_run, profile, require_takeout, no_takeout, rerender
+) -> None:
     """Run export according to config. Config resolved by account name convention."""
     if require_takeout and no_takeout:
         raise click.UsageError(
             "--require-takeout and --no-takeout ask for opposite things; pass one of them."
         )
+    if profile == "thumbnail_archive" and no_takeout and not dry_run:
+        raise click.UsageError("thumbnail_archive requires Takeout history ranges; remove --no-takeout.")
     exit_code = asyncio.run(
         _run_export(
             account,
@@ -575,6 +585,7 @@ def run_export(account, config, output, verify, dry_run, require_takeout, no_tak
             output,
             verify,
             dry_run,
+            profile=profile,
             quiet=common._QUIET,
             require_takeout=require_takeout,
             no_takeout=no_takeout,
@@ -785,23 +796,62 @@ async def _export_account_id(api, *, dry_run: bool) -> int | None:
     return me.id
 
 
+def _build_exporter(
+    api, state, cfg, renderer, downloader, account, quiet, account_id, profile, output_base
+) -> Any:
+    """Pass the resolved archive root and policy to the export loop."""
+    from tg_export.exporter import Exporter
+
+    return Exporter(
+        api=api,
+        state=state,
+        config=cfg,
+        renderer=renderer,
+        downloader=downloader,
+        account=account,
+        quiet=quiet,
+        account_id=account_id,
+        profile=profile,
+        output_base=output_base,
+    )
+
+
+async def _takeout_for_profile(api, cfg, profile, require_takeout, no_takeout, dry_run) -> bool:
+    if dry_run:
+        return False
+    return await _takeout_for_run(
+        api,
+        cfg,
+        require_takeout=require_takeout or profile == "thumbnail_archive",
+        no_takeout=no_takeout,
+    )
+
+
 async def _run_export(
     account,
     config_override,
     output_override,
     verify,
     dry_run,
+    profile="legacy",
     quiet=False,
     require_takeout=False,
     no_takeout=False,
     rerender=False,
 ) -> int:
     from tg_export.catalog import fetch_catalog
-    from tg_export.exporter import Exporter, forget_cancellation
+    from tg_export.exporter import forget_cancellation
     from tg_export.html.renderer import HtmlRenderer
     from tg_export.state import ExportState
 
     account, cfg, output_base, state_path = _export_destination(account, config_override, output_override)
+    if (
+        profile == "thumbnail_archive"
+        and not dry_run
+        and not (cfg.chats or any(folder.chats for folder in cfg.folders.values()))
+    ):
+        common.error("thumbnail_archive requires an explicit chat rule in chats or folders.*.chats")
+        return EXIT_FAILURE
     # Read before anything reaches the network: a bad `min_free_space` used to
     # be parsed inside `_build_downloader`, that is, after the connect and
     # after the Takeout request -- and a refused Takeout request costs a
@@ -820,13 +870,9 @@ async def _run_export(
         state = await resources.enter_async_context(ExportState(state_path))
         api, _ = await resources.enter_async_context(common.connected_api(account))
 
-        takeout_active = await _takeout_for_run(
-            api, cfg, require_takeout=require_takeout, no_takeout=no_takeout
-        )
-
+        takeout_active = await _takeout_for_profile(api, cfg, profile, require_takeout, no_takeout, dry_run)
         renderer = HtmlRenderer(output_dir=output_base, config=cfg.output)
         renderer.setup()
-
         downloader = _build_downloader(api, state, cfg, output_base, min_free_bytes)
         # The downloader keeps a read-only connection per sibling database for
         # the whole export; the stack closes them together with the rest.
@@ -834,18 +880,10 @@ async def _run_export(
 
         chats = await fetch_catalog(api, include_left=(cfg.left_channels_action != "skip"))
         account_id = await _export_account_id(api, dry_run=dry_run)
-        exporter = Exporter(
-            api=api,
-            state=state,
-            config=cfg,
-            renderer=renderer,
-            downloader=downloader,
-            account=account,
-            quiet=quiet,
-            account_id=account_id,
+        exporter = _build_exporter(
+            api, state, cfg, renderer, downloader, account, quiet, account_id, profile, output_base
         )
         stats = await exporter.run(dry_run=dry_run, verify=verify, chat_list=chats, rerender=rerender)
-
         await _report_export_result(
             exporter,
             stats,

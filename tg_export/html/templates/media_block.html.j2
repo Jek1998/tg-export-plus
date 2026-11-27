@@ -3,7 +3,11 @@
 {% if media %}
 {% set mtype = media.__class__.__name__ %}
 {% if mtype == "PhotoMedia" %}
-  {% if media.file and media.file.local_path %}
+  {% if media.preview_path is defined and media.preview_path %}
+  <div class="media-block">{% if media.original_path is defined and media.original_path %}<a href="{{ media.original_path|e }}">{% endif %}<img src="{{ media.preview_path|e }}" alt="photo preview" loading="lazy">{% if media.original_path is defined and media.original_path %}</a>{% endif %}</div>
+  {% elif media.original_path is defined and media.original_path %}
+  <div class="media-block"><img src="{{ media.original_path|e }}" alt="photo"></div>
+  {% elif media.file and media.file.local_path %}
   <div class="media-block"><img src="{{ media.file.local_path|e }}" alt="photo"></div>
   {% else %}
   <div class="media-block"><div class="file-block"><div class="file-icon">IMG</div><div class="file-info"><div class="file-name">Photo</div></div></div></div>
@@ -18,14 +22,20 @@
   {% elif media.type.value == "sticker" %}
   <div class="media-block"><div class="sticker">{{ (media.sticker_emoji or "")|e }} Sticker</div></div>
   {% elif media.type.value == "video" %}
-    {% if media.file and media.file.local_path %}
+    {% if media.original_path is defined and media.original_path %}
+    <div class="media-block"><video controls {% if media.preview_path is defined and media.preview_path %}poster="{{ media.preview_path|e }}" {% endif %}src="{{ media.original_path|e }}"></video></div>
+    {% elif media.file and media.file.local_path %}
     <div class="media-block"><video controls src="{{ media.file.local_path|e }}"></video></div>
+    {% elif media.preview_path is defined and media.preview_path %}
+    <div class="media-block"><img src="{{ media.preview_path|e }}" alt="video preview" loading="lazy"><div class="file-info">{{ name }} · Original not downloaded</div></div>
     {% else %}
     <div class="media-block"><div class="file-block"><div class="file-icon">VID</div><div class="file-info"><div class="file-name">{{ name }}</div><div class="file-size">{{ size }}</div></div></div></div>
     {% endif %}
   {% else %}
     {% set ext = name.rsplit(".", 1)[-1][:4]|upper if "." in name else "FILE" %}
-    {% if media.file and media.file.local_path %}
+    {% if media.original_path is defined and media.original_path %}
+    <div class="media-block"><a href="{{ media.original_path|e }}" class="file-block"><div class="file-icon">{{ ext }}</div><div class="file-info"><div class="file-name">{{ name }}</div><div class="file-size">{{ size }}</div></div></a></div>
+    {% elif media.file and media.file.local_path %}
     <div class="media-block"><a href="{{ media.file.local_path|e }}" class="file-block"><div class="file-icon">{{ ext }}</div><div class="file-info"><div class="file-name">{{ name }}</div><div class="file-size">{{ size }}</div></div></a></div>
     {% else %}
     <div class="media-block"><div class="file-block"><div class="file-icon">{{ ext }}</div><div class="file-info"><div class="file-name">{{ name }}</div><div class="file-size">{{ size }}</div></div></div></div>

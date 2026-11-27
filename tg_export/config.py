@@ -178,6 +178,16 @@ class Config:
     chats: list[ChatRule] = field(default_factory=list)
     unmatched_action: str = "skip"
 
+    def explicitly_selects(self, chat_id: int, chat_name: str, folder: str | None) -> bool:
+        """Whether a chat has its own rule, independent of broad defaults."""
+        rules = list(self.chats)
+        if folder is not None and folder in self.folders:
+            rules.extend(self.folders[folder].chats)
+        return any(
+            (rule.id is not None and rule.id == chat_id) or (rule.name is not None and rule.name == chat_name)
+            for rule in rules
+        )
+
     def max_media_file_size(self) -> int:
         """Largest media limit any exportable chat can ask for, in bytes.
 

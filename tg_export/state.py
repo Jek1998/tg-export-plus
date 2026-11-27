@@ -236,7 +236,14 @@ def _row_to_message(row: dict[str, Any]) -> Message:
     )
 
 
-def _load_month(db: sqlite3.Connection, chat_id: int, month_key: str) -> list[Message]:
+def _load_month(
+    db: sqlite3.Connection,
+    chat_id: int,
+    month_key: str,
+    archive_root: Path | None = None,
+    *,
+    media_catalog: bool = True,
+) -> list[Message]:
     """Read one month of a chat from an already open connection."""
     if month_key == UNKNOWN_MONTH_KEY:
         cur = db.execute(
@@ -256,7 +263,40 @@ def _load_month(db: sqlite3.Connection, chat_id: int, month_key: str) -> list[Me
             "SELECT * FROM messages WHERE chat_id=? AND date >= ? AND date < ? ORDER BY date, msg_id",
             (chat_id, start, end),
         )
-    return [_row_to_message(dict(r)) for r in cur.fetchall()]
+    messages = [_row_to_message(dict(r)) for r in cur.fetchall()]
+    if not media_catalog:
+        return messages
+    for start in range(0, len(messages), 500):
+        group = messages[start : start + 500]
+        ids = [msg.id for msg in group if msg.media is not None]
+        if not ids:
+            continue
+        placeholders = ",".join("?" for _ in ids)
+        rows = db.execute(
+            "SELECT s.msg_id,v.role,v.local_path FROM media_sources s "
+            "JOIN media_variants v ON v.asset_id=s.asset_id "
+            "WHERE s.chat_id=? AND s.msg_id IN (" + placeholders + ") "
+            "AND v.role IN ('static','embedded','original') "
+            "AND v.status='done' AND v.local_path IS NOT NULL "
+            "ORDER BY COALESCE(v.width,0)*COALESCE(v.height,0) DESC",
+            (chat_id, *ids),
+        ).fetchall()
+        paths: dict[int, str] = {}
+        originals: dict[int, str] = {}
+        root = (archive_root or Path.cwd()).resolve()
+        for msg_id, role, relative in rows:
+            target = (root / relative).resolve()
+            if not target.is_relative_to(root) or not target.is_file():
+                continue
+            if role == "original":
+                originals[msg_id] = str(target)
+            elif msg_id not in paths:
+                paths[msg_id] = str(target)
+        for msg in group:
+            if msg.media is not None:
+                msg.media.preview_path = paths.get(msg.id)
+                msg.media.original_path = originals.get(msg.id)
+    return messages
 
 
 @contextlib.contextmanager
@@ -283,7 +323,10 @@ def month_reader(db_path: Path, chat_id: int) -> Iterator[Any]:
         # it is the same guarantee stated once more, where a malformed path
         # cannot reach it.
         db.execute("PRAGMA query_only = ON")
-        yield lambda month_key: _load_month(db, chat_id, month_key)
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        yield lambda month_key: _load_month(
+            db, chat_id, month_key, db_path.parent, media_catalog=version >= 2
+        )
     finally:
         db.close()
 
@@ -595,7 +638,8 @@ class ExportState:
         await self.close()
 
     async def open(self) -> None:
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        if not self._read_only:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._acquire_lock()
         try:
             self._existing_db = self.db_path.is_file() and self.db_path.stat().st_size > 0
@@ -605,7 +649,11 @@ class ExportState:
             # first is the one SQLite then opens.
             if not self._read_only:
                 create_private_file(self.db_path)
-            self._db = await aiosqlite.connect(self.db_path, timeout=DB_TIMEOUT_SECONDS)
+            if self._read_only:
+                uri = f"file:{quote(str(self.db_path.resolve()))}?mode=ro"
+                self._db = await aiosqlite.connect(uri, uri=True, timeout=DB_TIMEOUT_SECONDS)
+            else:
+                self._db = await aiosqlite.connect(self.db_path, timeout=DB_TIMEOUT_SECONDS)
             self.db.row_factory = aiosqlite.Row
             await self._apply_pragmas()
             # Creating the schema is a write, and a reader must not attempt one
@@ -615,8 +663,9 @@ class ExportState:
                 await self._create_tables()
             # -wal and -shm appear when the connection opens, so they are
             # tightened here; the database file itself was created private above.
-            for suffix in ("", "-wal", "-shm"):
-                restrict_file(Path(f"{self.db_path}{suffix}"))
+            if not self._read_only:
+                for suffix in ("", "-wal", "-shm"):
+                    restrict_file(Path(f"{self.db_path}{suffix}"))
         except BaseException:
             # BaseException, not Exception: a second Ctrl+C cancels the task,
             # and CancelledError is not an Exception. Cancelled between the
@@ -637,13 +686,17 @@ class ExportState:
         # cache_size negative = KiB; mmap_size in bytes.
         # The v2 media catalog has composite foreign keys. Set this before any
         # schema or data transaction, on every connection opened here.
+        write_pragmas = (
+            () if self._read_only else ("PRAGMA journal_mode = WAL", "PRAGMA synchronous = NORMAL")
+        )
         for pragma in (
-            "PRAGMA journal_mode = WAL",
-            "PRAGMA synchronous = NORMAL",
+            *write_pragmas,
             "PRAGMA foreign_keys = ON",
             *READER_PRAGMAS,
         ):
             await self.db.execute(pragma)
+        if self._read_only:
+            await self.db.execute("PRAGMA query_only = ON")
 
     async def close(self) -> None:
         """Close the connection and release the lock, in that order.
@@ -1310,7 +1363,7 @@ class ExportState:
                 item.captured_at,
             ),
         )
-        if selection is not None and selection.kind == "static":
+        if selection is not None:
             await self.db.execute(
                 "INSERT OR IGNORE INTO media_jobs(variant_id,status,updated_at) VALUES (?,'pending',?)",
                 (variant_id, item.captured_at),
@@ -1323,6 +1376,41 @@ class ExportState:
         ) as cur:
             rows = await cur.fetchall()
             return [_row_to_message(dict(r)) for r in rows]
+
+    async def backfill_candidates(
+        self, chat_id: int, *, after_id: int = 0, limit: int = 100
+    ) -> list[Message]:
+        """Page legacy media messages that have no v2 source yet."""
+        async with self.db.execute(
+            "SELECT m.* FROM messages m WHERE m.chat_id=? AND m.msg_id>? AND m.media_type IS NOT NULL "
+            "AND NOT EXISTS (SELECT 1 FROM media_sources s WHERE s.chat_id=m.chat_id AND s.msg_id=m.msg_id) "
+            "ORDER BY m.msg_id LIMIT ?",
+            (chat_id, after_id, limit),
+        ) as cur:
+            return [_row_to_message(dict(row)) for row in await cur.fetchall()]
+
+    async def count_backfill_candidates(self, chat_id: int) -> int:
+        async with self.db.execute("PRAGMA user_version") as cur:
+            version_row = await cur.fetchone()
+        assert version_row is not None
+        version = version_row[0]
+        if version < 2:
+            sql = "SELECT count(*) FROM messages WHERE chat_id=? AND media_type IS NOT NULL"
+            args = (chat_id,)
+        else:
+            sql = (
+                "SELECT count(*) FROM messages m WHERE m.chat_id=? AND m.media_type IS NOT NULL "
+                "AND NOT EXISTS (SELECT 1 FROM media_sources s "
+                "WHERE s.chat_id=m.chat_id AND s.msg_id=m.msg_id)"
+            )
+            args = (chat_id,)
+        async with self.db.execute(
+            sql,
+            args,
+        ) as cur:
+            row = await cur.fetchone()
+        assert row is not None
+        return row[0]
 
     async def list_message_months(self, chat_id: int) -> list[str]:
         """Return sorted list of "YYYY-MM" keys present for the chat.
@@ -1479,7 +1567,7 @@ class ExportState:
     async def get_catalog_entry(self, chat_id: int) -> dict[str, Any] | None:
         """Direct lookup of a chat by id; avoids the LIKE '%%' full-table scan."""
         async with self.db.execute(
-            "SELECT chat_id, name, type FROM catalog_cache WHERE chat_id=?",
+            "SELECT * FROM catalog_cache WHERE chat_id=?",
             (chat_id,),
         ) as cur:
             row = await cur.fetchone()

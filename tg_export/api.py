@@ -325,7 +325,15 @@ class TgApi:
             )
         return folders
 
-    async def iter_messages(self, chat_id: int, **kwargs) -> AsyncIterator[Any]:
+    async def iter_messages(self, chat_id: int, *, range_mode: bool = False, **kwargs) -> AsyncIterator[Any]:
+        if range_mode:
+            if self.takeout is None:
+                raise ValueError("thumbnail archive history requires an active Takeout session")
+            from tg_export.takeout_ranges import iter_selected_history
+
+            async for msg in iter_selected_history(self.takeout, chat_id, **kwargs):
+                yield msg
+            return
         client = self._active_client
         async for msg in client.iter_messages(chat_id, **kwargs):
             yield msg

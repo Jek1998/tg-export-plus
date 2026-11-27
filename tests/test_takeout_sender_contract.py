@@ -11,6 +11,7 @@ from telethon.errors import FileMigrateError, FileReferenceExpiredError
 from telethon.sessions import MemorySession
 from telethon.tl import functions, types
 
+from tg_export.takeout_ranges import iter_selected_history
 from tg_export.thumbnails import fetch_thumbnail, select_thumbnail
 
 
@@ -57,6 +58,38 @@ def _client_and_senders(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(client, "_borrow_exported_sender", borrow)
     monkeypatch.setattr(client, "_return_exported_sender", release)
     return client, main, media, borrowed, returned
+
+
+@pytest.mark.asyncio
+async def test_selected_history_pages_are_nested_inside_range_and_takeout(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Итератор Telethon отправляет каждый диапазон в двух обёртках."""
+    client, main, _, _, _ = _client_and_senders(monkeypatch)
+    ranges = [types.MessageRange(min_id=1, max_id=20), types.MessageRange(min_id=21, max_id=40)]
+
+    def send(request: Any, ordered: bool = False) -> asyncio.Future[Any]:
+        main.requests.append(request)
+        answer: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        inner = request.query
+        if isinstance(inner, functions.messages.GetSplitRangesRequest):
+            answer.set_result(ranges)
+        elif isinstance(inner, functions.InvokeWithMessagesRangeRequest):
+            answer.set_result(types.messages.Messages(messages=[], chats=[], users=[], topics=[]))
+        else:
+            answer.set_exception(AssertionError(f"unexpected request: {type(inner).__name__}"))
+        return answer
+
+    monkeypatch.setattr(main, "send", send)
+    peer = types.InputPeerUser(user_id=7, access_hash=8)
+    assert [m async for m in iter_selected_history(client.takeout(finalize=False), peer)] == []
+    assert len(main.requests) == 3
+    assert all(isinstance(req, functions.InvokeWithTakeoutRequest) for req in main.requests)
+    assert isinstance(main.requests[0].query, functions.messages.GetSplitRangesRequest)
+    wrapped = [req.query for req in main.requests[1:]]
+    assert all(isinstance(req, functions.InvokeWithMessagesRangeRequest) for req in wrapped)
+    assert [req.range.max_id for req in wrapped] == [40, 20]
+    assert all(isinstance(req.query, functions.messages.GetHistoryRequest) for req in wrapped)
 
 
 @pytest.mark.asyncio

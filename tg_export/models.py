@@ -223,6 +223,8 @@ class Chat:
 class Media:
     type: MediaType
     file: FileInfo | None
+    preview_path: str | None = field(default=None, repr=False, compare=False, kw_only=True)
+    original_path: str | None = field(default=None, repr=False, compare=False, kw_only=True)
 
 
 @dataclass
@@ -768,6 +770,8 @@ _MEDIA_CLASSES_BY_NAME: dict[str, type[Media]] = {cls.__name__: cls for cls in _
 
 def media_to_dict(media: Media) -> dict[str, Any]:
     d = asdict(media)
+    d.pop("preview_path", None)  # render-only path; variants live in their own table
+    d.pop("original_path", None)
     d["__media_class__"] = type(media).__name__
     return d
 

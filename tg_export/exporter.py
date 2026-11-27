@@ -59,6 +59,7 @@ from tg_export.media import (
 )
 from tg_export.models import Chat, ForumTopic, Message
 from tg_export.state import ExportState
+from tg_export.variant_worker import VariantWorker
 from tg_export.verify import RedownloadResult, redownload_broken_files
 from tg_export.waits import WAITS, WaitBoard
 
@@ -706,6 +707,8 @@ class Exporter:
         account: str,
         quiet: bool = False,
         account_id: int | None = None,
+        profile: str = "legacy",
+        output_base: Path | None = None,
     ) -> None:
         self.api = api
         self.state = state
@@ -714,6 +717,8 @@ class Exporter:
         self.downloader = downloader
         self.account = account
         self.account_id = account_id
+        self.profile = profile
+        self.output_base = output_base
         # When True, progress (Live display) and routine status lines are
         # suppressed; errors and shutdown notices are still printed.
         self.quiet = quiet
@@ -845,7 +850,11 @@ class Exporter:
         """Keep the chats the config asks for; count the rest as skipped."""
         included: list[tuple[Chat, ChatExportConfig]] = []
         for chat in chat_list:
-            # Check left/archived actions before resolve_chat_config
+            if self.profile == "thumbnail_archive" and not self.config.explicitly_selects(
+                chat.id, chat.name, chat.folder
+            ):
+                stats.chats_skipped += 1
+                continue
             if chat.is_left and self.config.left_channels_action == "skip":
                 stats.chats_skipped += 1
                 continue
@@ -853,9 +862,6 @@ class Exporter:
                 stats.chats_skipped += 1
                 continue
 
-            # A chat these two settings let through must not be dropped again
-            # by `unmatched: skip`, the default: the setting that admitted it
-            # would then change nothing.
             admitted_by_flag = (
                 chat.is_left and self.config.left_channels_action == "export_with_defaults"
             ) or (chat.is_archived and self.config.archived_action == "export_with_defaults")
@@ -1044,7 +1050,7 @@ class Exporter:
         if chat_list is None:
             return stats
 
-        output_base = Path(self.config.output.path)
+        output_base = self.output_base or Path(self.config.output.path)
 
         included_chats = self._select_chats(chat_list, stats)
 
@@ -1111,11 +1117,14 @@ class Exporter:
             # Telethon -- behave as if the cancellation were still on its way.
             forget_cancellation()
 
-        if not dry_run and not self._force_shutdown and not self._shutdown:
+        if not dry_run and not self._force_shutdown and not self._shutdown and self.profile == "legacy":
             await self._run_global_data_phase(stats)
 
-        if verify and not self._force_shutdown:
+        if verify and not self._force_shutdown and self.profile == "legacy":
             await self._run_verify_phase(stats)
+        elif verify and not dry_run and not self._force_shutdown:
+            worker = VariantWorker(self.api, self.state, output_base)
+            stats.errors.extend(await worker.verify())
 
         return stats
 
@@ -1163,7 +1172,6 @@ class Exporter:
 
         iter_kwargs: dict = {}
         if date_to:
-            # Start from messages at date_to end-of-day
             iter_kwargs["offset_date"] = datetime.combine(date_to + timedelta(days=1), datetime.min.time())
 
         if last_msg_id > 0:
@@ -1193,13 +1201,15 @@ class Exporter:
                 media_config=chat_config.media,
             )
         else:
-            # Phase 2 skipped (full_history already True or shutdown). Still
-            # refresh messages_count: phase 1 batches may have added new messages.
             msg_count = await self._chat_message_count(chat.id, stats)
             if msg_count > 0:
                 await self.state.update_messages_count(chat.id, msg_count)
 
-        await self._render_chat_html(chat, chat_dir, stats)
+        new_previews = 0
+        if self.profile == "thumbnail_archive" and not self._shutdown:
+            worker = VariantWorker(self.api, self.state, self.output_base or Path(self.config.output.path))
+            new_previews = await worker.run_into_stats(chat.id, stats)
+        await self._render_chat_html(chat, chat_dir, stats, force=bool(new_previews))
         return stats
 
     async def _chat_message_count(self, chat_id: int, stats: ExportStats) -> int:
@@ -1329,7 +1339,10 @@ class Exporter:
         async with _MediaPipeline(
             self, chat_dir, stats, chat.id, self._download_window(), media_config
         ) as media:
-            async for tl_msg in self.api.iter_messages(chat.id, **iter_kwargs):
+            history_kwargs = iter_kwargs
+            if self.profile == "thumbnail_archive":
+                history_kwargs = {**iter_kwargs, "range_mode": True}
+            async for tl_msg in self.api.iter_messages(chat.id, **history_kwargs):
                 if self._shutdown:
                     break
                 if before_date_from(tl_msg.date):
@@ -1345,8 +1358,6 @@ class Exporter:
                 note_message(msg)
                 if not self._keep_message(msg, export_service_messages=keep_service):
                     continue
-                # A message joins the batch only once its own media is on
-                # disk, so the stored record carries the local path.
                 pending_capture[msg.id] = capture
                 batch.extend(
                     (ready, pending_capture.pop(ready.id)) for ready in await media.submit(msg, tl_msg)
@@ -1364,7 +1375,6 @@ class Exporter:
                     _log(progress_line())
                     last_progress_time = now
             else:
-                # for/else: iterator exhausted naturally (no break)
                 exhausted = True
             batch.extend((ready, pending_capture.pop(ready.id)) for ready in await media.drain())
         if batch:
@@ -1439,8 +1449,6 @@ class Exporter:
         """Phase 2: continue downward from the oldest message fetched so far."""
         current_oldest = oldest_msg_id
         phase2_max_id = last_msg_id
-        # The date_from/date_to bounds are still enforced per-message via
-        # before_date_from below.
         p2_kwargs = phase_two_kwargs(iter_kwargs, oldest_msg_id=oldest_msg_id, last_msg_id=last_msg_id)
 
         def note(msg: Message) -> None:
@@ -1462,6 +1470,8 @@ class Exporter:
             note_message=note,
             stored_line=lambda: f"{stats.messages_exported} msgs stored (oldest={current_oldest})",
         )
+        if self.profile == "thumbnail_archive" and self._shutdown:
+            return
 
         # Why atomic commit: phase 2 used to issue 4 separate commits
         # (last/oldest/full_history/messages_count). A network/process
@@ -1484,38 +1494,27 @@ class Exporter:
         if new_full:
             logger.debug("  %s: full history complete", chat.name)
 
-    async def _render_chat_html(self, chat: Chat, chat_dir: Path, stats: ExportStats) -> None:
+    async def _render_chat_html(
+        self, chat: Chat, chat_dir: Path, stats: ExportStats, *, force: bool = False
+    ) -> None:
         """Render the chat pages, one month at a time, off the event loop."""
-        if not self._rerender and self._pages_are_current(chat_dir, stats):
+        if not (self._rerender or force) and self._pages_are_current(chat_dir, stats):
             logger.debug("  %s: nothing new, keeping the rendered pages", chat.name)
             return
-        # Streaming month-by-month from SQLite avoids loading the full message
-        # list into memory.
         month_keys = await self.state.list_message_months(chat.id)
         if not month_keys:
             logger.debug("  %s: no messages in DB, skipping render", chat.name)
             return
+        from tg_export.html.renderer import render_chat_from_state
 
-        # Why: Jinja2 render is CPU-bound and blocks the event loop;
-        # _load_messages_for_month_sync uses a sync sqlite connection inside the
-        # worker thread to avoid mixing aiosqlite with to_thread.
-        db_path = self.state.db_path
-        chat_id = chat.id
-
-        def _render() -> None:
-            from tg_export.state import month_reader
-
-            # One read-only connection for the whole chat: see month_reader.
-            with month_reader(db_path, chat_id) as load_month:
-                # Why should_stop: render runs inside asyncio.to_thread; the
-                # worker thread cannot be cancelled by task.cancel, so without
-                # a checkpoint between months the default executor blocks
-                # asyncio shutdown until the entire chat is rendered.
-                self.renderer.render_chat_streaming(
-                    chat, month_keys, load_month, chat_dir, should_stop=lambda: self._shutdown
-                )
-
-        await asyncio.to_thread(_render)
+        await render_chat_from_state(
+            self.renderer,
+            self.state.db_path,
+            chat,
+            month_keys,
+            chat_dir,
+            should_stop=lambda: self._shutdown,
+        )
 
     def _download_window(self) -> int:
         """How many media downloads may be in flight at once.
@@ -1542,6 +1541,8 @@ class Exporter:
         downloader falls back to `defaults.media`.
         """
         if not msg.media:
+            return
+        if self.profile == "thumbnail_archive":
             return
         try:
             local_path, status = await self.downloader.download(

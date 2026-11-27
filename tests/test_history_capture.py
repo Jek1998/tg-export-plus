@@ -16,6 +16,7 @@ from telethon import types
 
 from tg_export.history_capture import capture_message
 from tg_export.state import ExportState
+from tg_export.variant_worker import VariantWorker
 
 
 def _tl(msg_id: int, *, bad_raw: bool = False):
@@ -170,7 +171,8 @@ async def test_no_safe_thumbnail_creates_no_download_job(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_history_walker_passes_preconversion_raw_to_batch(tmp_path, monkeypatch):
+@pytest.mark.parametrize("profile", ["legacy", "thumbnail_archive"])
+async def test_history_walker_passes_preconversion_raw_to_batch(tmp_path, monkeypatch, profile):
     """Обход истории снимает Raw до конвертации и передаёт его в пакет."""
     import tg_export.exporter as exporter_module
     from tg_export.exporter import Exporter, ExportStats
@@ -178,7 +180,10 @@ async def test_history_walker_passes_preconversion_raw_to_batch(tmp_path, monkey
     tl = SimpleNamespace(id=11, date=datetime(2024, 1, 1, tzinfo=UTC), media=None)
     tl.to_dict = lambda: {"_": "Message", "id": 11}
 
-    async def messages(*_args, **_kwargs):
+    calls = []
+
+    async def messages(*_args, **kwargs):
+        calls.append(kwargs)
         yield tl
 
     api = MagicMock()
@@ -186,7 +191,9 @@ async def test_history_walker_passes_preconversion_raw_to_batch(tmp_path, monkey
     state = MagicMock()
     state.store_history_batch = AsyncMock()
     downloader = MagicMock()
-    exporter = Exporter(api, state, MagicMock(), MagicMock(), downloader, "acc", account_id=42)
+    exporter = Exporter(
+        api, state, MagicMock(), MagicMock(), downloader, "acc", account_id=42, profile=profile
+    )
 
     def convert(value, chat_id):
         assert value is tl and chat_id == 7
@@ -218,3 +225,239 @@ async def test_history_walker_passes_preconversion_raw_to_batch(tmp_path, monkey
     state.store_history_batch.assert_awaited_once()
     saved = state.store_history_batch.await_args.args[0]
     assert saved[0][1].raw_json == '{"_":"Message","id":11}'
+    assert calls == ([{"range_mode": True}] if profile == "thumbnail_archive" else [{}])
+
+
+@pytest.mark.asyncio
+async def test_worker_downloads_exact_thumbnail_and_verify_stays_offline(tmp_path):
+    """Очередь запрашивает только m, а verify сверяет локальные байты без сети."""
+    state_path = tmp_path / "state.db"
+    async with ExportState(state_path) as state:
+        await state.store_history_batch([_record(11)])
+        client = MagicMock()
+        client.get_messages = AsyncMock(return_value=_tl(11))
+        client.download_file = AsyncMock(return_value=b"\xff\xd8photo\xff\xd9")
+        worker = VariantWorker(SimpleNamespace(client=client), state, tmp_path)
+        completed, byte_count, errors = await worker.run(7)
+        assert (completed, byte_count, errors) == (1, 9, [])
+        location = client.download_file.await_args.args[0]
+        assert isinstance(location, types.InputPhotoFileLocation)
+        assert location.thumb_size == "m"
+        assert await worker.verify() == []
+        assert client.download_file.await_count == 1
+        (tmp_path / "media_variants" / "1.jpg").write_bytes(b"tampered")
+        assert await worker.verify() == ["variant 1: corrupted"]
+        assert client.download_file.await_count == 1
+        assert await worker.retry_failed(7) == 1
+        assert (await worker.run(7))[0] == 1
+        assert await worker.verify() == []
+        assert client.download_file.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_thumbnail_worker_tries_another_saved_source_without_changing_variant(tmp_path):
+    """При недоступности первого сообщения повторяется только тот же размер миниатюры."""
+    async with ExportState(tmp_path / "state.db") as state:
+        await state.store_history_batch([_record(11), _record(12)])
+        client = MagicMock()
+        client.download_file = AsyncMock(return_value=b"\xff\xd8photo\xff\xd9")
+        worker = VariantWorker(SimpleNamespace(client=client), state, tmp_path)
+        first = (await worker.pending(7))[0].msg_id
+
+        async def get_message(_chat_id, *, ids):
+            return None if ids == first else _tl(ids)
+
+        client.get_messages = get_message
+        assert (await worker.run(7))[0] == 1
+        assert client.download_file.await_count == 1
+        assert client.download_file.await_args.args[0].thumb_size == "m"
+
+
+@pytest.mark.asyncio
+async def test_thumbnail_profile_never_calls_legacy_original_downloader(tmp_path):
+    """Профиль миниатюр не передаёт вложение legacy-загрузчику оригинала."""
+    from tg_export.exporter import Exporter, ExportStats
+    from tg_export.models import FileInfo, MediaType, PhotoMedia
+
+    downloader = MagicMock()
+    downloader.download = AsyncMock()
+    exporter = Exporter(
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        downloader,
+        "acc",
+        account_id=42,
+        profile="thumbnail_archive",
+    )
+    media = PhotoMedia(type=MediaType.photo, file=FileInfo(99, 100_000, "photo.jpg", "image/jpeg", None))
+    await exporter._process_media(
+        make_message(id=11, chat_id=7, media=media), _tl(11), tmp_path, ExportStats(), chat_id=7
+    )
+    downloader.download.assert_not_awaited()
+
+
+def test_thumbnail_profile_selects_only_individually_named_chats():
+    from tg_export.config import ChatRule, Config
+    from tg_export.exporter import Exporter, ExportStats
+
+    cfg = Config(chats=[ChatRule(id=7)])
+    exporter = Exporter(
+        MagicMock(), MagicMock(), cfg, MagicMock(), MagicMock(), "acc", profile="thumbnail_archive"
+    )
+    stats = ExportStats()
+    chosen = exporter._select_chats([make_chat(id=7), make_chat(id=8)], stats)
+    assert [chat.id for chat, _ in chosen] == [7]
+    assert stats.chats_skipped == 1
+
+
+@pytest.mark.asyncio
+async def test_interrupted_ranged_history_does_not_advance_legacy_cursor(tmp_path, monkeypatch):
+    """Прерывание между диапазонами сохраняет прежний курсор для повтора."""
+    from tg_export.exporter import Exporter, ExportStats
+
+    state = MagicMock()
+    state.commit_phase_progress = AsyncMock()
+    exporter = Exporter(
+        MagicMock(), state, MagicMock(), MagicMock(), MagicMock(), "acc", profile="thumbnail_archive"
+    )
+
+    async def interrupted(*_args, **_kwargs):
+        exporter._shutdown = True
+        return False
+
+    monkeypatch.setattr(exporter, "_walk_messages", interrupted)
+    await exporter._fetch_old_messages(
+        make_chat(id=7),
+        tmp_path,
+        ExportStats(),
+        last_msg_id=20,
+        oldest_msg_id=10,
+        iter_kwargs={},
+        before_date_from=lambda _: False,
+        progress_line=lambda: "",
+        media_config=MagicMock(),
+    )
+    state.commit_phase_progress.assert_not_awaited()
+
+
+class _ChunkStream:
+    def __init__(self, chunks):
+        self.chunks = chunks
+        self.closed = False
+
+    async def __aiter__(self):
+        for chunk in self.chunks:
+            yield chunk
+
+    async def close(self):
+        self.closed = True
+
+
+@pytest.mark.asyncio
+async def test_original_fetch_requires_exact_source_and_enforces_stream_limit(tmp_path):
+    """Явный original сверяет ID и останавливает поток на превышении лимита."""
+    async with ExportState(tmp_path / "state.db") as state:
+        await state.store_history_batch([_record(11)])
+        client = MagicMock()
+        changed = _tl(11)
+        changed.media.photo.id = 100
+        client.get_messages = AsyncMock(return_value=changed)
+        client.iter_download = MagicMock()
+        worker = VariantWorker(SimpleNamespace(client=client), state, tmp_path)
+        with pytest.raises(ValueError, match="source_changed"):
+            await worker.fetch_original(7, 11, max_bytes=100)
+        client.iter_download.assert_not_called()
+
+        unknown_size = _tl(11)
+        unknown_size.media.photo.sizes = [types.PhotoSizeEmpty(type="x")]
+        client.get_messages.return_value = unknown_size
+        stream = _ChunkStream([b"1234", b"5678"])
+        client.iter_download.return_value = stream
+        with pytest.raises(ValueError, match="exceeds max_bytes"):
+            await worker.fetch_original(7, 11, max_bytes=5)
+        assert stream.closed
+        assert not list((tmp_path / "media_variants").glob("*_original*"))
+        async with state.db.execute("SELECT status FROM media_variants WHERE role='original'") as cur:
+            failed = await cur.fetchone()
+        assert failed is not None and failed[0] == "failed"
+
+        client.iter_download.return_value = _ChunkStream([b"1234", b"5678"])
+        target, size = await worker.fetch_original(7, 11, max_bytes=10)
+        assert size == 8 and target.read_bytes() == b"12345678"
+        location = client.iter_download.call_args.args[0]
+        assert isinstance(location, types.InputPhotoFileLocation)
+        assert location.thumb_size == "x"
+        async with state.db.execute(
+            "SELECT role,status,actual_size FROM media_variants WHERE role='original'"
+        ) as cur:
+            row = await cur.fetchone()
+        assert row is not None and tuple(row) == ("original", "done", 8)
+
+
+@pytest.mark.asyncio
+async def test_backfill_uses_stored_message_ids_and_rejects_changed_media(tmp_path):
+    """Backfill читает старую БД и не привязывает изменённое вложение."""
+    from tg_export.models import FileInfo, MediaType, PhotoMedia
+
+    async with ExportState(tmp_path / "state.db") as state:
+        for msg_id in (11, 12):
+            media = PhotoMedia(type=MediaType.photo, file=FileInfo(99, 100_000, None, None, None))
+            await state.store_message(make_message(id=msg_id, chat_id=7, media=media))
+        await state.commit()
+        assert await state.count_backfill_candidates(7) == 2
+        same = _tl(11)
+        changed = _tl(12)
+        changed.media.photo.id = 100
+        client = MagicMock()
+        client.get_messages = AsyncMock(return_value=[same, changed])
+        worker = VariantWorker(SimpleNamespace(client=client), state, tmp_path)
+        assert await worker.backfill(7, 42) == (1, 1)
+        assert await state.count_backfill_candidates(7) == 1
+        assert await _count(state, "media_sources") == 1
+        assert await _count(state, "media_jobs") == 1
+
+
+@pytest.mark.asyncio
+async def test_offline_html_uses_saved_thumbnail_without_original(tmp_path):
+    """HTML для видео показывает локальную картинку без тега video и сети."""
+    from tg_export.config import OutputConfig
+    from tg_export.html.renderer import HtmlRenderer
+    from tg_export.models import DocumentMedia, FileInfo, MediaType
+    from tg_export.state import month_reader
+
+    doc = types.Document(
+        id=99,
+        access_hash=20,
+        file_reference=b"ref",
+        date=None,
+        mime_type="video/mp4",
+        size=10_000,
+        dc_id=2,
+        attributes=[],
+        thumbs=[types.PhotoSize(type="m", w=160, h=160, size=100)],
+    )
+    tl = _tl(11)
+    tl.media = SimpleNamespace(document=doc)
+    media = DocumentMedia(type=MediaType.video, file=FileInfo(99, 10_000, "clip.mp4", "video/mp4", None))
+    async with ExportState(tmp_path / "state.db") as state:
+        await state.store_history_batch(
+            [(make_message(id=11, chat_id=7, media=media), capture_message(tl, account_id=42, chat_id=7))]
+        )
+        client = MagicMock()
+        client.get_messages = AsyncMock(return_value=tl)
+        client.download_file = AsyncMock(return_value=b"\xff\xd8photo\xff\xd9")
+        worker = VariantWorker(SimpleNamespace(client=client), state, tmp_path)
+        assert (await worker.run(7))[0] == 1
+        chat_dir = tmp_path / "unfiled" / "Chat_7"
+        renderer = HtmlRenderer(output_dir=tmp_path, config=OutputConfig(path=str(tmp_path)))
+        renderer.setup()
+        with month_reader(state.db_path, 7) as load_month:
+            renderer.render_chat_streaming(make_chat(id=7), ["2024-01"], load_month, chat_dir)
+        html = (chat_dir / "messages_2024-01.html").read_text()
+        assert "video preview" in html
+        assert 'src="../../media_variants/1.jpg"' in html
+        assert "Original not downloaded" in html
+        assert "<video" not in html
+        assert client.download_file.await_count == 1

@@ -45,7 +45,7 @@ import click
 
 # Modules, not the group objects inside them: `tg_export.cli.tg` then means the
 # module in every context, and nothing shadows it at package level.
-from tg_export.cli import account, auth, common, export, state, takeout, tg
+from tg_export.cli import account, auth, common, export, media, state, takeout, tg
 from tg_export.cli.common import STATE_DB_NAME, quiet_third_party_loggers, resolve_log_level
 from tg_export.errors import EXIT_FAILURE, EXIT_OK, EXIT_SIGINT, TgExportError
 from tg_export.waits import watch_flood_waits
@@ -86,6 +86,7 @@ __all__ = [
     "common",
     "export",
     "main",
+    "media",
     "run_cli",
     "state",
     "takeout",
@@ -142,6 +143,7 @@ for _command in (
     takeout.takeout,
     tg.tg,
     state.state,
+    media.media,
     export.show_config,
     export.list_chats,
     export.init_config,

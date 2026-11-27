@@ -79,6 +79,17 @@ def run_env(tmp_path, monkeypatch):
     return MagicMock(api=api, exporter=exporter, stats=stats, out_dir=out_dir, cfg_dir=cfg_dir)
 
 
+def test_thumbnail_profile_rejects_unbounded_or_non_takeout_run(run_env):
+    """Профиль выбранных чатов отказывает до подключения при широком scope или без Takeout."""
+    no_takeout = CliRunner().invoke(main, ["run", "--profile", "thumbnail_archive", "--no-takeout"])
+    assert no_takeout.exit_code == 2
+    assert "requires Takeout" in no_takeout.output
+    no_chats = CliRunner().invoke(main, ["run", "--profile", "thumbnail_archive"])
+    assert no_chats.exit_code == 1
+    assert "explicit chat rule" in no_chats.output
+    run_env.api.connect.assert_not_awaited()
+
+
 def test_run_succeeds_and_reports_takeout(run_env):
     result = CliRunner().invoke(main, ["run"])
     assert result.exit_code == 0, result.output

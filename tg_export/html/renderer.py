@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import os
 import re
@@ -32,12 +33,30 @@ from tg_export.models import (
     TextPart,
     TextType,
 )
-from tg_export.state import UNKNOWN_MONTH_KEY
+from tg_export.state import UNKNOWN_MONTH_KEY, month_reader
 
 TEMPLATES_DIR = Path(__file__).parent / "templates"
 STATIC_DIR = Path(__file__).parent / "static"
 
 JOIN_WITHIN_SECONDS = 900  # 15 minutes
+
+
+async def render_chat_from_state(
+    renderer: HtmlRenderer,
+    db_path: Path,
+    chat: Chat,
+    month_keys: list[str],
+    chat_dir: Path,
+    *,
+    should_stop: Callable[[], bool] | None = None,
+) -> None:
+    """Render SQLite months in a worker thread with one read-only connection."""
+
+    def render() -> None:
+        with month_reader(db_path, chat.id) as load_month:
+            renderer.render_chat_streaming(chat, month_keys, load_month, chat_dir, should_stop=should_stop)
+
+    await asyncio.to_thread(render)
 
 
 # Where the shared stylesheet and the script sit, relative to the root of the
@@ -574,6 +593,12 @@ def _fix_media_path(msg: Message, chat_dir: Path, anchors: _PathAnchors) -> None
     media = msg.media
     if media is None:
         return
+    preview = getattr(media, "preview_path", None)
+    if preview:
+        media.preview_path = os.path.relpath(preview, start=chat_dir).replace("\\", "/")
+    original = getattr(media, "original_path", None)
+    if original:
+        media.original_path = os.path.relpath(original, start=chat_dir).replace("\\", "/")
     file_obj = getattr(media, "file", None)
     if file_obj is None or not file_obj.local_path:
         return
